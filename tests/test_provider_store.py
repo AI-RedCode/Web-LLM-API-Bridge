@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,33 @@ class ProviderStoreTests(unittest.TestCase):
             store.delete("test")
 
             self.assertFalse(store.exists("test"))
+
+    def test_loads_provider_json_with_legacy_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            providers_dir = Path(temp_dir)
+            (providers_dir / "legacy.json").write_text(
+                json.dumps(
+                    {
+                        "name": "legacy",
+                        "display_name": "Legacy",
+                        "url": "https://example.com/",
+                        "mode": "dom",
+                        "stream_url_pattern": "/api/chat",
+                        "input_selector": "textarea",
+                        "response_selector": ".response",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = ProviderStore(providers_dir)
+
+            provider = store.load("legacy")
+
+            self.assertEqual(provider.name, "legacy")
+            self.assertEqual(
+                [name.name for name in store.list()],
+                ["legacy"],
+            )
 
 
 if __name__ == "__main__":

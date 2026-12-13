@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import subprocess
@@ -7,11 +8,9 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -21,14 +20,13 @@ from app.provider_store import ProviderStore
 from app.settings import (
     BASE_DIR,
     COMMON_TIMEZONES,
-    BrowserFingerprintSettings,
     USER_AGENT_PLATFORM_MAP,
     USER_AGENT_PRESETS,
+    BrowserFingerprintSettings,
     load_browser_fingerprint_settings,
     save_browser_fingerprint_settings,
     settings,
 )
-
 
 store = ProviderStore()
 engine = BrowserEngine(store)
@@ -51,8 +49,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if session_file.exists():
             try:
                 await engine.login(p.name)
-            except Exception:
-                pass  # session may be stale, user can re-open
+            except Exception:  # noqa: S110, BLE001 - session may be stale, user can re-open
+                pass
     try:
         yield
     finally:
@@ -60,14 +58,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Web LLM API Bridge", version="1.0.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 app.mount("/novnc", StaticFiles(directory=NOVNC_PATH), name="novnc")
+
+
+async def require_api_key(request: Request) -> None:
+    if not settings.api_key:
+        return
+    authorization = request.headers.get("authorization", "")
+    if not hmac.compare_digest(
+        authorization.encode("latin-1"),
+        f"Bearer {settings.api_key}".encode(),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+protected = [Depends(require_api_key)]
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -75,7 +80,7 @@ async def dashboard() -> HTMLResponse:
     return HTMLResponse(DASHBOARD_PATH.read_text(encoding="utf-8"))
 
 
-@app.get("/api/providers")
+@app.get("/api/providers", dependencies=protected)
 async def list_providers() -> dict[str, Any]:
     return {
         "providers": [
@@ -89,13 +94,13 @@ async def list_providers() -> dict[str, Any]:
     }
 
 
-@app.post("/api/providers")
+@app.post("/api/providers", dependencies=protected)
 async def add_provider(request: ProviderCreateRequest) -> dict[str, Any]:
     provider = store.upsert(request)
     return {"provider": provider.model_dump(mode="json")}
 
 
-@app.post("/api/providers/{provider_name}/login")
+@app.post("/api/providers/{provider_name}/login", dependencies=protected)
 async def login_provider(provider_name: str) -> dict[str, Any]:
     if not store.exists(provider_name):
         raise HTTPException(status_code=404, detail="Unknown provider")
@@ -103,7 +108,7 @@ async def login_provider(provider_name: str) -> dict[str, Any]:
     return {"provider": runtime.model_dump(mode="json")}
 
 
-@app.post("/api/providers/{provider_name}/session")
+@app.post("/api/providers/{provider_name}/session", dependencies=protected)
 async def save_provider_session(provider_name: str) -> dict[str, Any]:
     if not store.exists(provider_name):
         raise HTTPException(status_code=404, detail="Unknown provider")
@@ -111,7 +116,7 @@ async def save_provider_session(provider_name: str) -> dict[str, Any]:
     return {"provider": runtime.model_dump(mode="json")}
 
 
-@app.post("/api/providers/{provider_name}/toggle")
+@app.post("/api/providers/{provider_name}/toggle", dependencies=protected)
 async def toggle_provider(provider_name: str) -> dict[str, Any]:
     if not store.exists(provider_name):
         raise HTTPException(status_code=404, detail="Unknown provider")
@@ -119,7 +124,7 @@ async def toggle_provider(provider_name: str) -> dict[str, Any]:
     return {"provider": provider.model_dump(mode="json")}
 
 
-@app.post("/api/providers/{provider_name}/delete")
+@app.post("/api/providers/{provider_name}/delete", dependencies=protected)
 async def delete_provider(provider_name: str) -> dict[str, Any]:
     if not store.exists(provider_name):
         raise HTTPException(status_code=404, detail="Unknown provider")
@@ -127,7 +132,7 @@ async def delete_provider(provider_name: str) -> dict[str, Any]:
     return {"deleted": True}
 
 
-@app.get("/api/settings/browser")
+@app.get("/api/settings/browser", dependencies=protected)
 async def get_browser_settings() -> dict[str, Any]:
     return {
         "settings": load_browser_fingerprint_settings().model_dump(mode="json"),
@@ -142,13 +147,13 @@ async def get_browser_settings() -> dict[str, Any]:
     }
 
 
-@app.post("/api/settings/browser")
+@app.post("/api/settings/browser", dependencies=protected)
 async def update_browser_settings(request: BrowserFingerprintSettings) -> dict[str, Any]:
     browser_settings = save_browser_fingerprint_settings(request)
     return {"settings": browser_settings.model_dump(mode="json")}
 
 
-@app.get("/v1/models")
+@app.get("/v1/models", dependencies=protected)
 async def list_models() -> dict[str, Any]:
     providers = await engine.list_runtimes()
     return {
@@ -167,7 +172,7 @@ async def list_models() -> dict[str, Any]:
     }
 
 
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions", dependencies=protected)
 async def chat_completions(request: ChatCompletionRequest):
     model = request.model or settings.default_model
     if not store.exists(model):
@@ -175,10 +180,9 @@ async def chat_completions(request: ChatCompletionRequest):
     if not store.load(model).enabled:
         raise HTTPException(status_code=404, detail=f"Unknown model/provider: {model}")
 
-    prompt = _messages_to_prompt(request.messages)
     if request.stream:
         return StreamingResponse(
-            _stream_openai_events(model, prompt),
+            _stream_openai_events(model, request.messages),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -187,7 +191,7 @@ async def chat_completions(request: ChatCompletionRequest):
             },
         )
 
-    content = await engine.complete(model, prompt)
+    content = await engine.complete(model, request.messages)
     created = int(time.time())
     return JSONResponse(
         {
@@ -211,7 +215,9 @@ async def chat_completions(request: ChatCompletionRequest):
     )
 
 
-async def _stream_openai_events(model: str, prompt: str) -> AsyncIterator[str]:
+async def _stream_openai_events(
+    model: str, messages: list[ChatMessage]
+) -> AsyncIterator[str]:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     initial = {
@@ -223,7 +229,7 @@ async def _stream_openai_events(model: str, prompt: str) -> AsyncIterator[str]:
     }
     yield _sse(initial)
     try:
-        async for chunk in engine.stream(model, prompt):
+        async for chunk in engine.stream(model, messages):
             if not chunk:
                 continue
             payload = {
@@ -256,28 +262,3 @@ def _start_vnc() -> None:
     if not VNC_SETUP_PATH.exists():
         raise RuntimeError(f"VNC setup script not found: {VNC_SETUP_PATH}")
     subprocess.run([str(VNC_SETUP_PATH)], cwd=str(BASE_DIR), check=True)
-
-
-def _messages_to_prompt(messages: list[ChatMessage]) -> str:
-    parts: list[str] = []
-    for message in messages:
-        content = _content_to_text(message.content)
-        if not content:
-            continue
-        if message.role == "user":
-            parts.append(content)
-        else:
-            parts.append(f"{message.role}: {content}")
-    return "\n\n".join(parts).strip()
-
-
-def _content_to_text(content: str | list[dict[str, Any]] | None) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    chunks: list[str] = []
-    for item in content:
-        if item.get("type") == "text":
-            chunks.append(str(item.get("text", "")))
-    return "\n".join(chunks)

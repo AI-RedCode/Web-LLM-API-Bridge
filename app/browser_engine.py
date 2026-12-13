@@ -5,29 +5,31 @@ import json
 import shutil
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from playwright.async_api import BrowserContext, Error, Page, Playwright, async_playwright
+from playwright.async_api import (
+    BrowserContext,
+    Error,
+    Page,
+    Playwright,
+    async_playwright,
+)
 
-from app.models import ProviderConfig, ProviderMode, ProviderRuntime, ProviderStatus
+from app.models import ChatMessage, ProviderConfig, ProviderRuntime, ProviderStatus
 from app.provider_store import ProviderStore
 from app.settings import (
     BROWSER_DIR,
-    DEFAULT_USER_AGENT,
     SESSIONS_DIR,
     BrowserFingerprintSettings,
-    default_extra_headers,
     ensure_data_dirs,
     load_browser_fingerprint_settings,
     settings,
 )
 
-
 CLOSED_BROWSER_ERROR = "Target page, context or browser has been closed"
 BROWSER_VIEWPORT = {"width": 1920, "height": 1080}
-CHROME_124_USER_AGENT = DEFAULT_USER_AGENT
-HUMAN_LIKE_HEADERS = default_extra_headers()
 WEBDRIVER_INIT_SCRIPT = "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
 STEALTH_INIT_SCRIPT = """
 (() => {
@@ -209,6 +211,7 @@ class ProviderHandle:
     lock: asyncio.Lock
     status: ProviderStatus = ProviderStatus.disconnected
     error: str | None = None
+    history: list[ChatMessage] = field(default_factory=list)
 
 
 class BrowserEngine:
@@ -264,31 +267,55 @@ class BrowserEngine:
             handle.error = str(exc)
         return self._runtime(handle.config, handle)
 
-    async def complete(self, provider_name: str, prompt: str) -> str:
+    async def complete(self, provider_name: str, messages: list[ChatMessage]) -> str:
         chunks: list[str] = []
-        async for chunk in self.stream(provider_name, prompt):
+        async for chunk in self.stream(provider_name, messages):
             chunks.append(chunk)
         return "".join(chunks)
 
-    async def stream(self, provider_name: str, prompt: str) -> AsyncIterator[str]:
+    async def stream(self, provider_name: str, messages: list[ChatMessage]) -> AsyncIterator[str]:
         handle = await self._get_or_create(provider_name)
         async with handle.lock:
             handle.status = ProviderStatus.busy
             handle.error = None
+            emitted: list[str] = []
             try:
-                if handle.config.mode == ProviderMode.network:
-                    async for chunk in self._network_then_dom_stream(handle, prompt):
-                        yield chunk
-                else:
-                    async for chunk in self._dom_stream(handle, prompt):
+                new_messages, reset = _plan_conversation(handle.history, messages)
+                if reset:
+                    handle = await self._reset_conversation(handle)
+                prompt = _build_prompt(new_messages)
+                async for chunk in self._dom_stream(handle, prompt):
+                    if chunk:
+                        emitted.append(chunk)
                         yield chunk
                 handle = self._handles.get(provider_name, handle)
+                handle.history = [
+                    *messages,
+                    ChatMessage(role="assistant", content="".join(emitted)),
+                ]
                 handle.status = ProviderStatus.connected
                 await self._save_session(handle)
-            except Exception as exc:  # noqa: BLE001 - surfaced to caller.
+            except (GeneratorExit, asyncio.CancelledError):
+                self._record_aborted_stream(provider_name, handle, messages, emitted)
+                raise
+            except Exception as exc:
                 handle.status = ProviderStatus.error
                 handle.error = str(exc)
                 raise
+
+    def _record_aborted_stream(
+        self,
+        provider_name: str,
+        handle: ProviderHandle,
+        messages: list[ChatMessage],
+        emitted: list[str],
+    ) -> None:
+        current = self._handles.get(provider_name, handle)
+        current.history = [
+            *messages,
+            ChatMessage(role="assistant", content="".join(emitted)),
+        ]
+        current.status = ProviderStatus.connected
 
     async def _get_or_create(self, provider_name: str) -> ProviderHandle:
         async with self._engine_lock:
@@ -400,7 +427,7 @@ class BrowserEngine:
             )
             try:
                 await asyncio.wait_for(process.wait(), timeout=10)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 process.kill()
                 await process.wait()
                 return False
@@ -452,6 +479,20 @@ class BrowserEngine:
             await handle.page.bring_to_front()
             return handle
 
+    async def _reset_conversation(self, handle: ProviderHandle) -> ProviderHandle:
+        if self._is_handle_alive(handle):
+            try:
+                await handle.page.reload(wait_until="domcontentloaded")
+                handle.history = []
+                return handle
+            except Error as exc:
+                if not self._is_closed_error(exc):
+                    raise
+        handle = await self._recreate_handle(handle.config.name, handle)
+        await handle.page.goto(str(handle.config.url), wait_until="domcontentloaded")
+        handle.history = []
+        return handle
+
     @staticmethod
     def _is_closed_error(exc: Error) -> bool:
         return CLOSED_BROWSER_ERROR in str(exc)
@@ -466,48 +507,57 @@ class BrowserEngine:
             handle = await self._goto_provider(handle)
             page = handle.page
 
-        previous_count = await self._response_count(page, handle.config)
-        await self._fill_prompt(page, handle.config, prompt)
-        await self._send_prompt(page, handle.config)
+        config = handle.config
+        previous_count = await self._response_count(page, config)
+        await self._fill_prompt(page, config, prompt)
+        await self._send_prompt(page, config)
 
-        response_locator = page.locator(handle.config.response_selector)
         started_at = time.monotonic()
-        last_text = ""
-        last_change = time.monotonic()
-
+        last_change = started_at
+        emitted = ""
         while True:
-            await page.wait_for_timeout(250)
-            current_count = await response_locator.count()
-            if current_count <= previous_count:
-                if time.monotonic() - started_at > settings.response_timeout_seconds:
-                    raise TimeoutError("Timed out waiting for provider response to start")
-                continue
+            current_count = await self._response_count(page, config)
+            if current_count > previous_count:
+                text = await self._latest_response_text(page, config)
+                delta = _stream_delta(emitted, text)
+                if delta:
+                    yield delta
+                    emitted += delta
+                    last_change = time.monotonic()
 
-            text = await self._latest_response_text(page, handle.config)
-            if text.startswith(last_text):
-                delta = text[len(last_text) :]
-            else:
-                delta = text
-
-            if delta:
-                yield delta
-                last_text = text
-                last_change = time.monotonic()
-
-            idle_for = time.monotonic() - last_change
-            timed_out = time.monotonic() - started_at > settings.response_timeout_seconds
-            if last_text and idle_for >= settings.response_idle_seconds:
+            now = time.monotonic()
+            if emitted and now - last_change >= settings.response_idle_seconds:
                 break
-            if timed_out:
-                raise TimeoutError("Timed out waiting for provider response to finish")
+            if now - started_at > settings.response_timeout_seconds:
+                if emitted:
+                    raise TimeoutError("Timed out waiting for provider response to finish")
+                raise TimeoutError("Timed out waiting for provider response to start")
+            await self._wait_for_dom_change(
+                page,
+                timeout=max(0.1, min(0.5, settings.response_timeout_seconds - (now - started_at))),
+            )
 
-    async def _network_then_dom_stream(
-        self, handle: ProviderHandle, prompt: str
-    ) -> AsyncIterator[str]:
-        # Provider network protocols change frequently. This hook keeps the public
-        # mode available while DOM streaming remains the dependable fallback.
-        async for chunk in self._dom_stream(handle, prompt):
-            yield chunk
+    @staticmethod
+    async def _wait_for_dom_change(page: Page, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(
+                page.evaluate(
+                    """() => new Promise((resolve) => {
+                        const observer = new MutationObserver(() => {
+                            observer.disconnect();
+                            resolve(true);
+                        });
+                        observer.observe(document.documentElement, {
+                            childList: true,
+                            subtree: true,
+                            characterData: true,
+                        });
+                    })"""
+                ),
+                timeout=timeout,
+            )
+        except (TimeoutError, Error):
+            pass
 
     async def _fill_prompt(self, page: Page, config: ProviderConfig, prompt: str) -> None:
         locator = page.locator(config.input_selector).last
@@ -557,7 +607,6 @@ class BrowserEngine:
             display_name=config.display_name,
             url=str(config.url),
             enabled=config.enabled,
-            mode=config.mode,
             status=status,
             error=error,
         )
@@ -568,3 +617,65 @@ class BrowserEngine:
     def _user_data_dir(self, config: ProviderConfig) -> Path:
         configured = Path(config.user_data_dir) if config.user_data_dir else None
         return configured or BROWSER_DIR / config.name
+
+
+def _plan_conversation(
+    history: list[ChatMessage], messages: list[ChatMessage]
+) -> tuple[list[ChatMessage], bool]:
+    if not history:
+        return messages, False
+    shared = _common_prefix_length(history, messages)
+    if shared == len(history) and len(messages) > len(history):
+        return messages[len(history) :], False
+    return messages, True
+
+
+def _common_prefix_length(history: list[ChatMessage], messages: list[ChatMessage]) -> int:
+    count = min(len(history), len(messages))
+    for index in range(count):
+        if history[index].role != messages[index].role:
+            return index
+        if _content_to_text(history[index].content) != _content_to_text(
+            messages[index].content
+        ):
+            return index
+    return count
+
+
+def _build_prompt(messages: list[ChatMessage]) -> str:
+    parts: list[str] = []
+    for message in messages:
+        content = _content_to_text(message.content)
+        if not content:
+            continue
+        if message.role == "user":
+            parts.append(content)
+        else:
+            parts.append(f"{message.role}: {content}")
+    return "\n\n".join(parts).strip()
+
+
+def _content_to_text(content: str | list[dict[str, Any]] | None) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    chunks: list[str] = []
+    for item in content:
+        if item.get("type") == "text":
+            chunks.append(str(item.get("text", "")))
+    return "\n".join(chunks)
+
+
+def _stream_delta(previous: str, current: str) -> str:
+    if not current:
+        return ""
+    if not previous:
+        return current
+    if current.startswith(previous):
+        return current[len(previous) :]
+    limit = min(len(previous), len(current))
+    shared = 0
+    while shared < limit and previous[shared] == current[shared]:
+        shared += 1
+    return current[shared:]

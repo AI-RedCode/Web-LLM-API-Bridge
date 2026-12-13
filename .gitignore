@@ -9,3 +9,5 @@ data/browser/
 data/vnc/
 data/*.db
 .env
+server.log
+data/browser_settings.json

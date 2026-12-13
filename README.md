@@ -222,7 +222,6 @@ Example provider file:
   "name": "myllm",
   "display_name": "My LLM",
   "url": "https://example.com/chat",
-  "mode": "dom",
   "input_selector": "textarea, [contenteditable='true']",
   "send_button_selector": "button[type='submit']",
   "response_selector": ".assistant-message",
@@ -283,9 +282,15 @@ Common settings:
 LLM_BRIDGE_HOST=127.0.0.1
 LLM_BRIDGE_PORT=9920
 LLM_BRIDGE_DEFAULT_MODEL=chatgpt
+LLM_BRIDGE_API_KEY=
 LLM_BRIDGE_RESPONSE_IDLE_SECONDS=1.5
 LLM_BRIDGE_RESPONSE_TIMEOUT_SECONDS=180
 ```
+
+When `LLM_BRIDGE_API_KEY` is set, every `/v1/*` and `/api/*` request must carry
+`Authorization: Bearer <key>`. The dashboard reads the key from the sidebar
+input and stores it in browser local storage. When the variable is empty (the
+default), the API is open for local use.
 
 Browser fingerprint settings can also be edited from the dashboard and are saved
 to `data/browser_settings.json`.
@@ -296,8 +301,13 @@ to `data/browser_settings.json`.
   selectors in the dashboard or the matching `data/providers/*.json` file.
 - Some providers may require login, captchas, rate limits, or manual browser
   interaction.
-- This bridge is intended for local use. If you expose it to a network, put it
-  behind your own authentication and access controls.
+- The bridge keeps per-provider conversation state: when a client sends a
+  message list that extends the previous one, only the new turns are typed into
+  the page and the web UI supplies the earlier context. If the history
+  diverges, the page is reloaded and the full transcript is sent again.
+- This bridge is intended for local use. If you expose it to a network, set
+  `LLM_BRIDGE_API_KEY` and put it behind your own authentication and access
+  controls.
 
 ## License
 

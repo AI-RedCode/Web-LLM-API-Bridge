@@ -63,6 +63,10 @@
       gap: 6px;
     }
 
+    .api-key-label {
+      margin-top: 22px;
+    }
+
     .nav-button {
       width: 100%;
       display: flex;
@@ -679,6 +683,9 @@
         <button class="nav-button" data-view-button="settings">Settings</button>
         <button class="nav-button" data-view-button="help">Help</button>
       </nav>
+      <label class="api-key-label">API Key
+        <input id="apiKey" type="password" placeholder="Only if LLM_BRIDGE_API_KEY is set" autocomplete="off">
+      </label>
     </aside>
     <main>
       <section class="view active" data-view="providers">
@@ -739,7 +746,7 @@
         <div class="topbar">
           <div>
             <h1>Add Provider</h1>
-            <div class="subtle">Create a DOM-mode provider config in data/providers.</div>
+            <div class="subtle">Create a provider config in data/providers.</div>
           </div>
         </div>
         <div class="form-panel">
@@ -753,7 +760,6 @@
             <label>Send Button Selector<input name="send_button_selector" placeholder="button[type='submit']"></label>
             <label>Response Selector<input name="response_selector" placeholder=".markdown, [data-message-author-role='assistant']" required></label>
             <label>Response Text Selector<input name="response_text_selector" placeholder=".markdown"></label>
-            <label>Network Stream URL Pattern<input name="stream_url_pattern" placeholder="/api/chat"></label>
             <div class="error-text" id="formError"></div>
             <button class="primary" type="submit">Add Provider</button>
           </form>
@@ -896,6 +902,7 @@
     const chatStatus = document.querySelector("#chatStatus");
     const clearChat = document.querySelector("#clearChat");
     const settingsToast = document.querySelector("#settingsToast");
+    const apiKeyInput = document.querySelector("#apiKey");
     const vncUrl = `/novnc/vnc_lite.html?host=${encodeURIComponent(window.location.hostname || "127.0.0.1")}&port=6080&path=websockify&scale=true`;
     let browserSettings = null;
     let browserOptions = {timezones: [], user_agents: [], user_agent_platforms: {}};
@@ -907,6 +914,17 @@
     let chatAbortReason = "";
     let settingsToastTimer = null;
     const CHAT_REQUEST_TIMEOUT_MS = 120000;
+
+    apiKeyInput.value = window.localStorage.getItem("llmBridgeApiKey") || "";
+    apiKeyInput.addEventListener("change", () => {
+      window.localStorage.setItem("llmBridgeApiKey", apiKeyInput.value.trim());
+      loadProviders();
+    });
+
+    function authHeaders(extra = {}) {
+      const key = apiKeyInput.value.trim();
+      return key ? {...extra, Authorization: `Bearer ${key}`} : {...extra};
+    }
 
     function showToast(message, durationMs = 3000) {
       window.clearTimeout(settingsToastTimer);
@@ -970,7 +988,7 @@
       });
       const response = await fetch("/api/providers", {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
+        headers: authHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify(data),
       });
       if (!response.ok) {
@@ -983,7 +1001,7 @@
     });
 
     async function login(name) {
-      const response = await fetch(`/api/providers/${encodeURIComponent(name)}/login`, {method: "POST"});
+      const response = await fetch(`/api/providers/${encodeURIComponent(name)}/login`, {method: "POST", headers: authHeaders()});
       if (!response.ok) {
         throw new Error(await response.text());
       }
@@ -992,7 +1010,15 @@
     }
 
     async function loadProviders() {
-      const response = await fetch("/api/providers");
+      const response = await fetch("/api/providers", {headers: authHeaders()});
+      if (!response.ok) {
+        providers = [];
+        grid.innerHTML = response.status === 401
+          ? '<div class="error-text">Invalid API key. Enter the correct key in the sidebar; it will reload automatically.</div>'
+          : `<div class="error-text">Failed to load providers (HTTP ${response.status}).</div>`;
+        updateChatProviders();
+        return;
+      }
       const payload = await response.json();
       providers = payload.providers || [];
       grid.innerHTML = payload.providers.map((provider) => card(provider)).join("");
@@ -1015,7 +1041,7 @@
     }
 
     async function loadBrowserSettings() {
-      const response = await fetch("/api/settings/browser");
+      const response = await fetch("/api/settings/browser", {headers: authHeaders()});
       const payload = await response.json();
       browserSettings = payload.settings;
       browserOptions = payload.options || browserOptions;
@@ -1104,7 +1130,7 @@
       try {
         const response = await fetch("/api/settings/browser", {
           method: "POST",
-          headers: {"Content-Type": "application/json"},
+          headers: authHeaders({"Content-Type": "application/json"}),
           body: JSON.stringify(payload),
         });
         if (!response.ok) {
@@ -1120,7 +1146,7 @@
     }
 
     async function saveSession(name) {
-      const response = await fetch(`/api/providers/${encodeURIComponent(name)}/session`, {method: "POST"});
+      const response = await fetch(`/api/providers/${encodeURIComponent(name)}/session`, {method: "POST", headers: authHeaders()});
       if (!response.ok) {
         throw new Error(await response.text());
       }
@@ -1129,12 +1155,12 @@
     }
 
     async function toggleProvider(name) {
-      await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {method: "POST"});
+      await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {method: "POST", headers: authHeaders()});
       await loadProviders();
     }
 
     async function deleteProvider(name) {
-      await fetch(`/api/providers/${encodeURIComponent(name)}/delete`, {method: "POST"});
+      await fetch(`/api/providers/${encodeURIComponent(name)}/delete`, {method: "POST", headers: authHeaders()});
       await loadProviders();
     }
 
@@ -1228,7 +1254,7 @@
       try {
         const response = await fetch("/v1/chat/completions", {
           method: "POST",
-          headers: {"Content-Type": "application/json"},
+          headers: authHeaders({"Content-Type": "application/json"}),
           signal: chatAbortController.signal,
           body: JSON.stringify({
             model,
@@ -1338,7 +1364,6 @@
           </div>
           <div class="meta">
             <span>Model<br><strong>${providerName}</strong></span>
-            <span>Mode<br><strong>${escapeHtml(provider.mode)}</strong></span>
           </div>
           ${error}
           <div class="card-actions">

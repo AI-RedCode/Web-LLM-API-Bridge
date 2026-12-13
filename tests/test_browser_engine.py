@@ -7,14 +7,22 @@ from unittest.mock import AsyncMock, patch
 from playwright.async_api import Error
 
 from app.browser_engine import (
-    CHROME_124_USER_AGENT,
-    HUMAN_LIKE_HEADERS,
     STEALTH_INIT_SCRIPT,
     BrowserEngine,
     ProviderHandle,
+    _build_prompt,
+    _common_prefix_length,
+    _content_to_text,
+    _plan_conversation,
+    _stream_delta,
 )
-from app.models import ProviderConfig, ProviderStatus
-from app.settings import BrowserFingerprintSettings, USER_AGENT_PRESETS
+from app.models import ChatMessage, ProviderConfig, ProviderStatus
+from app.settings import (
+    DEFAULT_USER_AGENT,
+    USER_AGENT_PRESETS,
+    BrowserFingerprintSettings,
+    default_extra_headers,
+)
 
 
 class FakePage:
@@ -161,8 +169,8 @@ class BrowserEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("executable_path", launch_kwargs)
         self.assertNotIn("viewport", launch_kwargs)
         self.assertNotIn("no_sandbox", launch_kwargs)
-        self.assertEqual(launch_kwargs["user_agent"], CHROME_124_USER_AGENT)
-        self.assertEqual(launch_kwargs["extra_http_headers"], HUMAN_LIKE_HEADERS)
+        self.assertEqual(launch_kwargs["user_agent"], DEFAULT_USER_AGENT)
+        self.assertEqual(launch_kwargs["extra_http_headers"], default_extra_headers())
         self.assertEqual(launch_kwargs["locale"], "en-US")
         self.assertEqual(launch_kwargs["timezone_id"], "America/New_York")
         self.assertEqual(launch_kwargs["args"][0], "--window-size=1920,1080")
@@ -174,7 +182,7 @@ class BrowserEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--start-maximized", launch_kwargs["args"])
         self.assertIn("--window-position=0,0", launch_kwargs["args"])
         self.assertIn("--window-size=1920,1080", launch_kwargs["args"])
-        self.assertIn(f"--user-agent={CHROME_124_USER_AGENT}", launch_kwargs["args"])
+        self.assertIn(f"--user-agent={DEFAULT_USER_AGENT}", launch_kwargs["args"])
         maximize_window.assert_awaited_once_with()
         self.assertEqual(len(context.init_scripts), 1)
         self.assertIn("Navigator.prototype, \"webdriver\"", context.init_scripts[0])
@@ -198,7 +206,7 @@ class BrowserEngineTests(unittest.IsolatedAsyncioTestCase):
         engine = BrowserEngine(FakeStore(config))
         fake_playwright = FakePlaywright([context])
         engine._playwright = fake_playwright
-        user_agent = USER_AGENT_PRESETS["Chrome 124 Linux"]
+        user_agent = USER_AGENT_PRESETS["Chrome 159 Linux"]
         browser_settings = BrowserFingerprintSettings(
             user_agent=user_agent,
             extra_headers={"Accept-Language": "fr-FR,fr;q=0.9"},
@@ -216,7 +224,15 @@ class BrowserEngineTests(unittest.IsolatedAsyncioTestCase):
 
         launch_kwargs = fake_playwright.chromium.launch_kwargs[0]
         self.assertEqual(launch_kwargs["user_agent"], user_agent)
-        self.assertEqual(launch_kwargs["extra_http_headers"], {"Accept-Language": "fr-FR,fr;q=0.9"})
+        self.assertEqual(
+            launch_kwargs["extra_http_headers"],
+            {
+                "Accept-Language": "fr-FR,fr;q=0.9",
+                "Sec-CH-UA": '"Chromium";v="159", "Google Chrome";v="159", "Not?A_Brand";v="24"',
+                "Sec-CH-UA-Mobile": "?0",
+                "Sec-CH-UA-Platform": '"Linux"',
+            },
+        )
         self.assertEqual(launch_kwargs["locale"], "fr-FR")
         self.assertEqual(launch_kwargs["timezone_id"], "Europe/Paris")
         self.assertIn(f"--user-agent={user_agent}", launch_kwargs["args"])
@@ -269,6 +285,214 @@ class BrowserEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(context.init_scripts), 1)
         self.assertEqual(page.goto_init_script_counts, [1])
         self.assertIn(STEALTH_INIT_SCRIPT.splitlines()[0], context.init_scripts[0])
+
+
+class StreamDeltaTests(unittest.TestCase):
+    def test_returns_full_text_when_nothing_emitted(self) -> None:
+        self.assertEqual(_stream_delta("", "Hello"), "Hello")
+
+    def test_returns_appended_suffix(self) -> None:
+        self.assertEqual(_stream_delta("Hello", "Hello world"), " world")
+
+    def test_returns_empty_when_text_unchanged(self) -> None:
+        self.assertEqual(_stream_delta("Hello", "Hello"), "")
+
+    def test_returns_empty_when_text_shrinks(self) -> None:
+        self.assertEqual(_stream_delta("Hello world", "Hello"), "")
+
+    def test_regrowth_after_shrink_does_not_duplicate(self) -> None:
+        self.assertEqual(_stream_delta("Hello world", "Hello"), "")
+        self.assertEqual(_stream_delta("Hello world", "Hello world"), "")
+
+    def test_rerender_growth_emits_only_new_tail(self) -> None:
+        self.assertEqual(_stream_delta("Hello wor", "Hello world"), "ld")
+
+    def test_full_replacement_emits_new_text(self) -> None:
+        self.assertEqual(_stream_delta("Hello", "Goodbye"), "Goodbye")
+
+    def test_empty_current_returns_empty(self) -> None:
+        self.assertEqual(_stream_delta("Hello", ""), "")
+
+
+class ConversationPlanTests(unittest.TestCase):
+    def test_empty_history_sends_everything_without_reset(self) -> None:
+        messages = [ChatMessage(role="user", content="Hi")]
+
+        new_messages, reset = _plan_conversation([], messages)
+
+        self.assertEqual(new_messages, messages)
+        self.assertFalse(reset)
+
+    def test_extended_history_sends_only_new_tail(self) -> None:
+        history = [
+            ChatMessage(role="user", content="Hi"),
+            ChatMessage(role="assistant", content="Hello"),
+        ]
+        messages = [
+            *history,
+            ChatMessage(role="user", content="How are you?"),
+        ]
+
+        new_messages, reset = _plan_conversation(history, messages)
+
+        self.assertFalse(reset)
+        self.assertEqual(new_messages, [ChatMessage(role="user", content="How are you?")])
+
+    def test_diverged_history_resets_and_sends_everything(self) -> None:
+        history = [ChatMessage(role="user", content="Hi")]
+        messages = [ChatMessage(role="user", content="Different")]
+
+        new_messages, reset = _plan_conversation(history, messages)
+
+        self.assertTrue(reset)
+        self.assertEqual(new_messages, messages)
+
+    def test_identical_history_resets(self) -> None:
+        history = [ChatMessage(role="user", content="Hi")]
+
+        new_messages, reset = _plan_conversation(history, history)
+
+        self.assertTrue(reset)
+        self.assertEqual(new_messages, history)
+
+    def test_content_shape_differences_still_match(self) -> None:
+        history = [ChatMessage(role="user", content=[{"type": "text", "text": "Hi"}])]
+        messages = [
+            *history,
+            ChatMessage(role="user", content="Next"),
+        ]
+
+        new_messages, reset = _plan_conversation(history, messages)
+
+        self.assertFalse(reset)
+        self.assertEqual(len(new_messages), 1)
+
+
+class PromptBuildingTests(unittest.TestCase):
+    def test_folds_system_messages_into_prompt(self) -> None:
+        prompt = _build_prompt([
+            ChatMessage(role="system", content="Be terse."),
+            ChatMessage(role="user", content="Hi"),
+        ])
+
+        self.assertEqual(prompt, "system: Be terse.\n\nHi")
+
+    def test_skips_empty_content(self) -> None:
+        prompt = _build_prompt([
+            ChatMessage(role="user", content=""),
+            ChatMessage(role="user", content=None),
+            ChatMessage(role="user", content="Hi"),
+        ])
+
+        self.assertEqual(prompt, "Hi")
+
+    def test_content_to_text_handles_list_content(self) -> None:
+        self.assertEqual(
+            _content_to_text([{"type": "text", "text": "a"}, {"type": "image"}]),
+            "a",
+        )
+        self.assertEqual(_content_to_text(None), "")
+        self.assertEqual(_content_to_text("plain"), "plain")
+
+
+class CommonPrefixTests(unittest.TestCase):
+    def test_counts_matching_prefix(self) -> None:
+        history = [
+            ChatMessage(role="user", content="a"),
+            ChatMessage(role="assistant", content="b"),
+        ]
+        messages = [
+            ChatMessage(role="user", content="a"),
+            ChatMessage(role="assistant", content="b"),
+            ChatMessage(role="user", content="c"),
+        ]
+
+        self.assertEqual(_common_prefix_length(history, messages), 2)
+
+    def test_stops_at_first_difference(self) -> None:
+        history = [ChatMessage(role="user", content="a")]
+        messages = [ChatMessage(role="user", content="z")]
+
+        self.assertEqual(_common_prefix_length(history, messages), 0)
+
+
+class StreamHistoryTests(unittest.IsolatedAsyncioTestCase):
+    def make_engine(self) -> tuple[BrowserEngine, ProviderHandle]:
+        config = provider_config()
+        page = FakePage()
+        context = FakeContext(page)
+        engine = BrowserEngine(FakeStore(config))
+        handle = ProviderHandle(
+            config=config,
+            context=context,
+            page=page,
+            lock=asyncio.Lock(),
+        )
+        engine._handles[config.name] = handle
+        return engine, handle
+
+    async def test_records_history_on_success(self) -> None:
+        engine, handle = self.make_engine()
+
+        async def fake_dom_stream(handle_arg, prompt):
+            yield "Hello"
+            yield " world"
+
+        messages = [ChatMessage(role="user", content="Hi")]
+        with (
+            patch.object(engine, "_dom_stream", fake_dom_stream),
+            patch.object(engine, "_save_session", new=AsyncMock()),
+        ):
+            chunks = [chunk async for chunk in engine.stream(handle.config.name, messages)]
+
+        self.assertEqual(chunks, ["Hello", " world"])
+        self.assertEqual(
+            handle.history,
+            [*messages, ChatMessage(role="assistant", content="Hello world")],
+        )
+        self.assertEqual(handle.status, ProviderStatus.connected)
+
+    async def test_records_partial_history_on_client_abort(self) -> None:
+        engine, handle = self.make_engine()
+
+        async def fake_dom_stream(handle_arg, prompt):
+            yield "Hello"
+            yield " world"
+            yield " never reached"
+
+        messages = [ChatMessage(role="user", content="Hi")]
+        with patch.object(engine, "_dom_stream", fake_dom_stream):
+            stream = engine.stream(handle.config.name, messages)
+            first = await stream.__anext__()
+            second = await stream.__anext__()
+            await stream.aclose()
+
+        self.assertEqual([first, second], ["Hello", " world"])
+        self.assertEqual(
+            handle.history,
+            [*messages, ChatMessage(role="assistant", content="Hello world")],
+        )
+        self.assertEqual(handle.status, ProviderStatus.connected)
+
+    async def test_records_partial_history_on_cancellation(self) -> None:
+        engine, handle = self.make_engine()
+
+        async def fake_dom_stream(handle_arg, prompt):
+            yield "Hello"
+            yield " world"
+
+        messages = [ChatMessage(role="user", content="Hi")]
+        with patch.object(engine, "_dom_stream", fake_dom_stream):
+            stream = engine.stream(handle.config.name, messages)
+            await stream.__anext__()
+            with self.assertRaises(asyncio.CancelledError):
+                await stream.athrow(asyncio.CancelledError())
+
+        self.assertEqual(
+            handle.history,
+            [*messages, ChatMessage(role="assistant", content="Hello")],
+        )
+        self.assertEqual(handle.status, ProviderStatus.connected)
 
 
 if __name__ == "__main__":

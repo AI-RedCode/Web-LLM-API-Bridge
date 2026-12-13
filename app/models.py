@@ -13,22 +13,15 @@ class ProviderStatus(str, Enum):
     busy = "busy"
 
 
-class ProviderMode(str, Enum):
-    dom = "dom"
-    network = "network"
-
-
 class ProviderConfig(BaseModel):
     name: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
     display_name: str
     url: HttpUrl
     enabled: bool = True
-    mode: ProviderMode = ProviderMode.dom
     input_selector: str
     send_button_selector: str | None = None
     response_selector: str
     response_text_selector: str | None = None
-    stream_url_pattern: str | None = None
     user_data_dir: str | None = None
 
 
@@ -37,7 +30,6 @@ class ProviderRuntime(BaseModel):
     display_name: str
     url: str
     enabled: bool
-    mode: ProviderMode
     status: ProviderStatus
     error: str | None = None
 
@@ -63,4 +55,3 @@ class ProviderCreateRequest(BaseModel):
     send_button_selector: str | None = None
     response_selector: str
     response_text_selector: str | None = None
-    stream_url_pattern: str | None = None
